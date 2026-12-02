@@ -5,8 +5,11 @@
 #define ORB_HPP
 
 #include "orb_core.hpp"
+#include <memory>
 #include <string>
 #include <vector>
+
+class ThreadPool;
 
 // Elapsed time (in milliseconds) for one named stage of detectAndCompute.
 // Populated only when a non-null vector is passed in; purely additive
@@ -40,12 +43,27 @@ public:
         ScoreType scoreType = HARRIS_SCORE, int patchSize = 31, int fastThreshold = 20);
 
     // Detects keypoints and computes descriptors
-    // image: Input 8-bit grayscale image
+    // image: Input 8-bit grayscale image, as a non-owning view (pointer, cols,
+    //        rows, step >= cols). The buffer is only read; level 0 of the
+    //        pyramid is the view itself, so nothing is copied. An Image8U
+    //        converts implicitly. An empty view (cols or rows 0) clears the
+    //        outputs and returns; a malformed one (null data with a non-zero
+    //        size, negative size, step < cols) throws std::invalid_argument.
     // keypoints: Extracted keypoints
     // descriptors: Output descriptors (each row corresponds to a keypoint)
     // stageTimings: if non-null, appended with per-stage elapsed time
-    void detectAndCompute(const Image8U& image, std::vector<KeyPoint>& keypoints, Image8U& descriptors,
+    void detectAndCompute(const ImageView8U& image, std::vector<KeyPoint>& keypoints, Image8U& descriptors,
                           std::vector<StageTiming>* stageTimings = nullptr);
+
+    // Number of threads detectAndCompute may use for the pyramid resize, the
+    // FAST detection and the blur (issue #19); default 1. n <= 0 counts as 1.
+    // Returns the effective count: on a wasm32 build without pthreads it is
+    // always 1. Output is identical for every thread count: the kernels split
+    // rows into bands and merge them in order. Copies of an ORB share its pool,
+    // so two copies running detectAndCompute at the same time take turns in
+    // the kernels; give each its own setNumThreads call for full parallelism.
+    int setNumThreads(int n);
+    int numThreads() const { return numThreads_; }
 
 private:
     int nfeatures;
@@ -57,6 +75,9 @@ private:
     ScoreType scoreType;
     int patchSize;
     int fastThreshold;
+
+    int numThreads_ = 1;
+    std::shared_ptr<ThreadPool> pool_;   // numThreads_ - 1 workers, null for 1 thread
 
     // Helper to compute scale for a specific pyramid level
     float getScale(int level) const;
