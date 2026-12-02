@@ -1,11 +1,11 @@
 
 # Standalone ORB Implementation
 
-[![CI](https://github.com/kalwalt/orbFromCV/actions/workflows/ci.yml/badge.svg)](https://github.com/kalwalt/orbFromCV/actions/workflows/ci.yml)
+[![CI](https://github.com/webarkit/orbFromCV/actions/workflows/ci.yml/badge.svg)](https://github.com/webarkit/orbFromCV/actions/workflows/ci.yml)
 
 This project is an experimental port of the **ORB (Oriented FAST and Rotated BRIEF)** feature detection and description algorithm, extracted and adapted from the OpenCV source code to run **without any OpenCV dependencies**.
 
-> **Status: v0.1.3, early/experimental.** The core pipeline is implemented, tested, and matches OpenCV 4.10.0's `cv::ORB` on the committed reference scene: all 500 keypoints on all 8 octaves, 491 of them at the identical float position with a byte-identical descriptor (see [Validation against OpenCV](#validation-against-opencv) below). It is still single-threaded and scalar — see [Project Status & Roadmap](#project-status--roadmap).
+> **Status: v0.2.0, early/experimental.** The core pipeline is implemented, tested, and matches OpenCV 4.10.0's `cv::ORB` on the committed reference scene: all 500 keypoints on all 8 octaves, 491 of them at the identical float position with a byte-identical descriptor (see [Validation against OpenCV](#validation-against-opencv) below). The blur, resize and FAST kernels have SSE2 / NEON / WASM SIMD paths and can run on several threads, with output identical to the scalar single-threaded path — see [Project Status & Roadmap](#project-status--roadmap).
 
 ## Project Overview
 
@@ -14,7 +14,7 @@ The goal of this repository is to provide a lightweight, header-and-source C++ i
 ### Key Features
 - **Zero OpenCV Dependencies**: All necessary structures (Image, KeyPoint, Point, Rect) and algorithms (FAST, Harris Response, Image Pyramid, Gaussian Blur, Bilinear Resize) are implemented from scratch using standard C++.
 - **C++14 Standard**: Uses modern C++ features while maintaining broad compatibility.
-- **Performance Oriented**: Separable Gaussian blur and fixed-point bilinear resize, both bit-identical to what `cv::ORB` computes, with row-major memory access patterns designed for future SIMD/WASM optimizations.
+- **Performance Oriented**: Separable Gaussian blur and fixed-point bilinear resize, both bit-identical to what `cv::ORB` computes, with SSE2 / NEON / WASM SIMD128 kernels and an opt-in thread pool (`setNumThreads`) that never change the output bytes.
 - **Complete Pipeline**: Supports the full ORB pipeline including pyramid construction, FAST detection, Harris scoring, Intensity Centroid orientation, and BRIEF descriptor computation.
 - **Tested against OpenCV**: A diagnostic tool (`compare_orb`) validates keypoint, orientation, and descriptor agreement against `cv::ORB` on real images.
 
@@ -53,7 +53,7 @@ Build options (all `-D<name>=ON|OFF` on the `cmake` line):
 
 | Option | Default | Effect |
 |---|---|---|
-| `ORB_ENABLE_SIMD` | `ON` | SSE2 / NEON / WASM SIMD128 kernels where the compiler targets them (`-msimd128` is added for wasm32). Every kernel keeps a scalar path that produces the same bytes, so `OFF` only costs speed; `orbSimdActive()` reports which one a build uses. The blur, resize and FAST kernels have explicit vector paths ([issue #19](https://github.com/kalwalt/orbFromCV/issues/19)). |
+| `ORB_ENABLE_SIMD` | `ON` | SSE2 / NEON / WASM SIMD128 kernels where the compiler targets them (`-msimd128` is added for wasm32). Every kernel keeps a scalar path that produces the same bytes, so `OFF` only costs speed; `orbSimdActive()` reports which one a build uses. The blur, resize and FAST kernels have explicit vector paths ([issue #19](https://github.com/webarkit/orbFromCV/issues/19)). |
 | `ORB_SANITIZE` | `OFF` | AddressSanitizer + UndefinedBehaviorSanitizer on every target. |
 | `ORB_BUILD_TOOLS`, `ORB_BUILD_TESTS`, `ORB_INSTALL` | `ON` top-level, `OFF` as a subproject | Tools, test suite, install rules. |
 | `BUILD_OPENCV_COMPARISON` | `OFF` | The `compare_orb` tool (needs OpenCV). |
@@ -69,7 +69,7 @@ ctest --test-dir build-wasm --output-on-failure   # runs orb_tests.js under node
 node build-wasm/orb_test.js <path_to_image>
 ```
 
-Executables come out as `.js` + `.wasm` pairs. The build enables C++ exceptions (the constructor throws on bad parameters), memory growth, and `NODERAWFS` so the programs read the host file system; a browser build would drop `NODERAWFS` and wrap `detectAndCompute` with embind, which is a follow-up to [issue #27](https://github.com/kalwalt/orbFromCV/issues/27). In the pipeline the `ImageView8U` input maps directly onto a `Uint8Array` in WASM memory, with no copy.
+Executables come out as `.js` + `.wasm` pairs. The build enables C++ exceptions (the constructor throws on bad parameters), memory growth, and `NODERAWFS` so the programs read the host file system; a browser build would drop `NODERAWFS` and wrap `detectAndCompute` with embind, which is a follow-up to [issue #27](https://github.com/webarkit/orbFromCV/issues/27). In the pipeline the `ImageView8U` input maps directly onto a `Uint8Array` in WASM memory, with no copy.
 
 ### Using the library from another project
 
@@ -132,7 +132,16 @@ cmake --build build --target profile_orb
 ./build/profile_orb <path_to_image> [repeats] [threads]
 ```
 
-On a real photo, FAST detection is currently the largest stage, followed by Gaussian blur and pyramid construction. Two earlier hotspots have been fixed: the O(n²) non-maximal suppression in FAST ([issue #7](https://github.com/kalwalt/orbFromCV/issues/7)) and the column-strided Gaussian blur ([issue #13](https://github.com/kalwalt/orbFromCV/issues/13)). The blur got slower again in v0.1.3, when it was changed to compute exactly what `cv::ORB` computes ([issue #39](https://github.com/kalwalt/orbFromCV/issues/39)); the SIMD work in [issue #19](https://github.com/kalwalt/orbFromCV/issues/19) is meant to recover that.
+On a real photo, FAST detection is the largest stage, followed by Gaussian blur and pyramid construction. `profile_orb pinball.jpg 10` (1637x2048, 8 levels, g++ 13 Release in WSL, medians of 3 interleaved rounds on a loaded machine; the ratios matter more than the absolute values):
+
+| stage | v0.1.3 | v0.2.0, 1 thread | v0.2.0, 4 threads |
+|---|---|---|---|
+| pyramid | 25.4 ms | 20.4 ms | 7.8 ms |
+| fast_detection | 110.4 ms | 52.9 ms | 32.1 ms |
+| gaussian_blur | 32.1 ms | 28.5 ms | 14.7 ms |
+| **total** | **170.4 ms** | **104.5 ms** | **57.5 ms** |
+
+v0.2.0 adds the SSE2 / NEON / WASM SIMD kernels and the thread pool of [issue #19](https://github.com/webarkit/orbFromCV/issues/19); the `fast_detection` timer also covers the per-level sort and cut of keypoints. Earlier hotspots fixed: the O(n²) non-maximal suppression in FAST ([issue #7](https://github.com/webarkit/orbFromCV/issues/7)) and the column-strided Gaussian blur ([issue #13](https://github.com/webarkit/orbFromCV/issues/13)).
 
 ### `compare_orb` — validation against OpenCV's `cv::ORB`
 
@@ -197,7 +206,7 @@ by jamicaw56).
 
 The one known remaining divergence is the orientation angle: this port uses
 `std::atan2` where `cv::ORB` uses the `fastAtan2` polynomial, which moves a few
-descriptors by 1–3 bits ([issue #49](https://github.com/kalwalt/orbFromCV/issues/49)).
+descriptors by 1–3 bits ([issue #49](https://github.com/webarkit/orbFromCV/issues/49)).
 
 The optional `compare_orb` tool described above still exists for comparing
 against an installed OpenCV on arbitrary images.
@@ -208,17 +217,19 @@ against an installed OpenCV on arbitrary images.
 - Full ORB pipeline: pyramid construction, FAST-9 detection with non-maximal suppression, Harris/FAST scoring, orientation (intensity centroid), BRIEF descriptors (`WTA_K` 2/3/4).
 - Unit test suite, OpenCV 4.10.0 parity fixtures, and CI (Linux + Windows + ASan/UBSan).
 - Matches `cv::ORB` on the reference scene for all 500 keypoints (see above).
-- Constructor validation: unsupported parameters (`firstLevel != 0`, `wta_k` outside 2–4, ...) throw `std::invalid_argument` ([issue #23](https://github.com/kalwalt/orbFromCV/issues/23)).
-- CMake package (`find_package(StandaloneORB)`, `StandaloneORB::orb`) and a non-owning `ImageView8U` input, so a caller's buffer is read in place ([issue #28](https://github.com/kalwalt/orbFromCV/issues/28)).
-- Performance hotspots fixed: grid-based FAST non-maximal suppression ([issue #7](https://github.com/kalwalt/orbFromCV/issues/7)) and a row-accumulated Gaussian blur ([issue #13](https://github.com/kalwalt/orbFromCV/issues/13)).
+- Constructor validation: unsupported parameters (`firstLevel != 0`, `wta_k` outside 2–4, ...) throw `std::invalid_argument` ([issue #23](https://github.com/webarkit/orbFromCV/issues/23)).
+- CMake package (`find_package(StandaloneORB)`, `StandaloneORB::orb`) and a non-owning `ImageView8U` input, so a caller's buffer is read in place ([issue #28](https://github.com/webarkit/orbFromCV/issues/28)).
+- Performance hotspots fixed: grid-based FAST non-maximal suppression ([issue #7](https://github.com/webarkit/orbFromCV/issues/7)) and a row-accumulated Gaussian blur ([issue #13](https://github.com/webarkit/orbFromCV/issues/13)).
+- SIMD kernels (SSE2, NEON, WASM SIMD128) for the Gaussian blur, the pyramid resize and FAST, behind `ORB_ENABLE_SIMD`, and opt-in multithreading over row bands with `ORB::setNumThreads(n)`; every path produces the same bytes ([issue #19](https://github.com/webarkit/orbFromCV/issues/19)).
+- WebAssembly: the library and the test suite build and run for wasm32 with Emscripten in CI, SIMD on and off ([issue #27](https://github.com/webarkit/orbFromCV/issues/27)).
 
 **Known limitations / open work:**
-- **Performance**: this is still a single-threaded, scalar (non-SIMD) implementation, and noticeably slower than OpenCV's SIMD/IPP/multi-threaded build as a result. A SIMD variant is planned ([issue #19](https://github.com/kalwalt/orbFromCV/issues/19)).
-- **Orientation angle**: `std::atan2` instead of `fastAtan2` ([issue #49](https://github.com/kalwalt/orbFromCV/issues/49)); descriptors can differ from OpenCV's by a few bits at some keypoints.
+- **Performance**: the Harris, orientation and descriptor stages are still scalar, FAST keeps a sequential tail (grid clear and non-maximal suppression) that limits its thread scaling ([issue #65](https://github.com/webarkit/orbFromCV/issues/65)), and the wasm32 build is single-threaded until a pthreads build exists ([issue #64](https://github.com/webarkit/orbFromCV/issues/64)). A WebGPU backend for native and wasm is being planned ([issue #67](https://github.com/webarkit/orbFromCV/issues/67)).
+- **Orientation angle**: `std::atan2` instead of `fastAtan2` ([issue #49](https://github.com/webarkit/orbFromCV/issues/49)); descriptors can differ from OpenCV's by a few bits at some keypoints.
 - **`firstLevel`**: only 0 is supported; OpenCV's upscaled levels below the input are not implemented.
-- WebAssembly: the library and the test suite build and run for wasm32 in CI ([issue #27](https://github.com/kalwalt/orbFromCV/issues/27)); a JS/embind wrapper and WASM SIMD are follow-ups (see [issue #19](https://github.com/kalwalt/orbFromCV/issues/19)).
+- WebAssembly: there is no browser module or JS/TypeScript binding yet; that is the v0.3.0 milestone ([issues #68–#72](https://github.com/webarkit/orbFromCV/milestone/4)).
 
-Track ongoing work via the [issue tracker](https://github.com/kalwalt/orbFromCV/issues). Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+Track ongoing work via the [issue tracker](https://github.com/webarkit/orbFromCV/issues). Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
